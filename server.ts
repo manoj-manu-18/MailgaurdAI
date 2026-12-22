@@ -6,6 +6,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { DEMO_EMAILS } from './server/data/demoEmails.js';
 import { runSecurityOrchestrator } from './server/agents/orchestrator.js';
+import { isGeminiConfigured, getGeminiHealth, GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL } from './server/genai/geminiExplanation.js';
 import { GmailAccountState, ModelEvaluation, SystemSettings, ThreatAnalysis, UserFeedback, UserProfile, EmailSourcesSummary, EmailSource, AnalysisRunStats } from './src/types.js';
 import {
   isOAuthConfigured,
@@ -14,7 +15,11 @@ import {
   getDefaultRedirectUri,
   getOAuthDiagnostics,
   createOAuthState,
-  validateAndConsumeOAuthState
+  validateAndConsumeOAuthState,
+  getTrustedOriginFromRedirectUri,
+  sanitizeOAuthErrorMessage,
+  classifyGoogleOAuthError,
+  extractGoogleApiError
 } from './server/gmail/gmailAuth.js';
 import { getAuthenticatedGmailClient } from './server/gmail/gmailClient.js';
 import {
@@ -36,9 +41,66 @@ import { StoredTokens } from './server/gmail/gmailTypes.js';
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const PORT = 3000;
 
   app.use(express.json());
+
+  // Prevent 404 errors when browsers or embedded previews probe /favicon.ico directly
+  app.get('/favicon.ico', (_req, res) => {
+    res.status(204).end();
+  });
+
+  function escapeHtml(value: unknown): string {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeJsonForScript(value: unknown): string {
+    return JSON.stringify(value ?? '')
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+  }
+
+  // Block public HTTP access to OAuth state, token, env, and backend storage files
+  app.use((req, res, next) => {
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(req.path || '/');
+    } catch {
+      return res.status(400).send('Bad Request');
+    }
+    const normalized = path.posix.normalize(decodedPath.replace(/\\/g, '/')).toLowerCase();
+    const isSensitiveFile =
+      /(^|\/)\.mailguard_[^/]*$/i.test(normalized) ||
+      /(^|\/)mailguard_oauth_states\.json(\.tmp.*)?$/i.test(normalized) ||
+      /(^|\/)\.env(\.[^/]+)?$/i.test(normalized) ||
+      /(^|\/)[^/]+\.(pem|key|crt|sqlite|sqlite3)$/i.test(normalized) ||
+      /^\/(data|server)(\/|$)/i.test(normalized) ||
+      (normalized.startsWith('/@fs/') && /(\.mailguard_|mailguard_oauth_states\.json|\.env|\/data\/)/i.test(normalized));
+
+    if (isSensitiveFile && !normalized.startsWith('/api/')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    next();
+  });
+
+  // Redirect browser navigations opened via 0.0.0.0:3000 to localhost:3000 so OAuth origin matches redirect URI
+  app.use((req, res, next) => {
+    const hostHeader = (req.get('host') || '').toLowerCase();
+    if (req.method === 'GET' && hostHeader.startsWith('0.0.0.0:')) {
+      const portPart = hostHeader.split(':')[1] || String(PORT);
+      return res.redirect(302, `http://localhost:${portPart}${req.originalUrl || '/'}`);
+    }
+    next();
+  });
 
   // In-memory data store for user session & tokens
   let currentUser: UserProfile = {
@@ -49,8 +111,21 @@ async function startServer() {
     createdAt: new Date().toISOString()
   };
 
-  // User-mapped secure OAuth tokens (never sent to client)
+  // User-mapped secure OAuth tokens & bound redirect URIs (never sent to client)
   let userGmailTokens: Record<string, StoredTokens> = {};
+  let userGmailRedirectUris: Record<string, string> = {};
+  // Sanitized metadata from the latest OAuth callback attempt (never stores codes, secrets, or tokens)
+  let lastOAuthDiagnostic: {
+    timestamp: string;
+    stage: 'auth_callback_error' | 'state_validation' | 'token_exchange' | 'success';
+    source: 'google' | 'backend';
+    errorCode: string | null;
+    httpStatus: number;
+    redirectUri: string;
+    hasCode: boolean;
+    callbackReceivedState: boolean;
+    summary: string;
+  } | null = null;
 
   let gmailState: GmailAccountState = {
     isConnected: false,
@@ -138,11 +213,14 @@ async function startServer() {
     };
   }
 
-  // Initialize demo email analyses without overwriting account storage
+  // Initialize demo email analyses sequentially to avoid bursting Gemini API quotas at startup
   const initDemoThreats = async () => {
     try {
       console.log('Initializing MailGuard AI security orchestrator on 7 demo emails...');
-      const analyses = await Promise.all(DEMO_EMAILS.map(email => runSecurityOrchestrator(email)));
+      const analyses: ThreatAnalysis[] = [];
+      for (const email of DEMO_EMAILS) {
+        analyses.push(await runSecurityOrchestrator(email));
+      }
       demoThreats = analyses;
       gmailState.emailSourcesSummary = computeEmailSourcesSummary(demoThreats);
       console.log(`Analyzed ${demoThreats.length} initial demo threat samples successfully.`);
@@ -155,7 +233,8 @@ async function startServer() {
   // API Routes
   app.get('/api/health', (req, res) => {
     const oauthConfigured = isOAuthConfigured();
-    const geminiConfigured = !!(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
+    const geminiConfigured = isGeminiConfigured();
+    const geminiHealth = getGeminiHealth();
     const active = getActiveThreats();
 
     res.json({
@@ -166,6 +245,9 @@ async function startServer() {
       gmailOAuthStatus: oauthConfigured ? 'READY' : 'NOT CONFIGURED',
       connectedAccountStatus: gmailState.isConnected ? 'CONNECTED' : 'DISCONNECTED',
       geminiStatus: geminiConfigured ? 'CONFIGURED' : 'NOT CONFIGURED',
+      geminiModel: geminiHealth.lastModelUsed || geminiHealth.primaryModel,
+      geminiLastStatus: geminiHealth.lastStatus,
+      geminiLastErrorCategory: geminiHealth.lastErrorCategory,
       securityAgentsStatus: 'OPERATIONAL',
       activeThreatsCount: active.filter(t => t.status !== 'FAILED' && t.riskScore.severity !== 'SAFE').length
     });
@@ -210,7 +292,8 @@ async function startServer() {
       expectedEmail: currentUser.email,
       isConnected: gmailState.isConnected,
       connectedEmail: gmailState.email,
-      status: gmailState.status
+      status: gmailState.status,
+      lastOAuthDiagnostic
     });
   });
 
@@ -225,174 +308,232 @@ async function startServer() {
     try {
       const hostHeader = req.get('host');
       const redirectUri = getDefaultRedirectUri(hostHeader);
-      const stateEntry = createOAuthState(currentUser.id, redirectUri);
 
-      console.log(`[Gmail OAuth] Initiating authorization with redirectUri: ${redirectUri}`);
+      if (hostHeader && (hostHeader.includes('localhost') || hostHeader.includes('127.0.0.1'))) {
+        try {
+          const redirectOrigin = new URL(redirectUri).host.toLowerCase();
+          if (redirectOrigin !== hostHeader.toLowerCase()) {
+            console.warn(`[Gmail OAuth Warning] Request host (${hostHeader}) differs from effective redirect URI host (${redirectOrigin}). Verify GOOGLE_REDIRECT_URI in your local .env matches http://localhost:3000/api/gmail/oauth/callback.`);
+          }
+        } catch {
+          // Ignore malformed URI warning
+        }
+      }
+
+      const stateEntry = createOAuthState(currentUser.id, redirectUri);
       const authUrl = generateAuthUrl(stateEntry.stateToken, redirectUri);
 
-      res.json({ url: authUrl, state: stateEntry.stateToken, redirectUri });
+      // Safe Diagnostic Logging: verifies state generation without exposing secrets
+      const stateGenerated = Boolean(stateEntry && stateEntry.stateToken);
+      const authUrlContainsState = Boolean(authUrl && authUrl.includes('state='));
+      const origin = getTrustedOriginFromRedirectUri(redirectUri);
+      console.log(`[Gmail OAuth Auth Start] stateGenerated: ${stateGenerated}, authUrlContainsState: ${authUrlContainsState}, redirectUri: ${redirectUri}`);
+
+      res.json({ url: authUrl, state: stateEntry.stateToken, redirectUri, origin });
     } catch (err: any) {
-      console.error('[Gmail OAuth Error] Failed to generate OAuth URL:', err?.message || err);
-      res.status(500).json({ error: err.message || 'Failed to generate OAuth URL' });
+      console.error('[Gmail OAuth Error] Failed to generate OAuth URL:', sanitizeOAuthErrorMessage(err?.message || err));
+      res.status(500).json({ error: sanitizeOAuthErrorMessage(err?.message || 'Failed to generate OAuth URL') });
     }
   });
 
-  app.get('/api/gmail/oauth/callback', async (req, res) => {
-    const { code, state, error, error_description } = req.query;
+  const handleGmailOAuthCallback = async (req: express.Request, res: express.Response) => {
+    // Robust extraction: supports Express req.query as well as direct URL parsing from req.originalUrl / req.url
+    let code = req.query.code;
+    let state = req.query.state;
+    let error = req.query.error;
+    let error_description = req.query.error_description;
 
-    if (error) {
-      const errCode = String(error || 'unknown_error');
-      const errDesc = String(error_description || 'Authorization was not granted by the user or Google Cloud.');
-      const isAccessDenied = errCode === 'access_denied';
+    const rawCandidateUrl = req.originalUrl || req.url || '';
+    if ((!state || !code) && rawCandidateUrl.includes('?')) {
+      try {
+        const fullUrl = new URL(rawCandidateUrl, `http://${req.get('host') || 'localhost:3000'}`);
+        if (!state) state = fullUrl.searchParams.get('state') || undefined;
+        if (!code) code = fullUrl.searchParams.get('code') || undefined;
+        if (!error) error = fullUrl.searchParams.get('error') || undefined;
+        if (!error_description) error_description = fullUrl.searchParams.get('error_description') || undefined;
+      } catch {
+        // Fallback parse attempt completed
+      }
+    }
 
-      console.warn(`[Gmail OAuth Callback] Google returned authorization error: ${errCode} - ${errDesc}`);
+    const hostHeader = req.get('host');
+    const expectedRedirectUri = getDefaultRedirectUri(hostHeader);
+    const postMessageTargetOrigin = getTrustedOriginFromRedirectUri(expectedRedirectUri);
+    const queryKeys = Object.keys(req.query || {}).sort();
+    const stateType = Array.isArray(state) ? 'array' : typeof state;
+    const normalizedCodeRaw = (typeof code === 'string')
+      ? code.trim()
+      : (Array.isArray(code) && typeof code[0] === 'string' ? code[0].trim() : '');
+    const callbackReceivedState = Array.isArray(state)
+      ? state.some(item => typeof item === 'string' && item.trim().length > 0)
+      : (typeof state === 'string' && state.trim().length > 0);
 
-      return res.send(`
+    const renderClassifiedErrorHtml = (classified: ReturnType<typeof classifyGoogleOAuthError>) => `
         <!DOCTYPE html>
         <html>
           <head>
-            <title>Gmail Authorization Failed</title>
+            <title>${escapeHtml(classified.title)} - MailGuard AI</title>
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <style>
-              body { background: #090d16; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 2rem; display: flex; align-items: center; justify-content: center; min-height: 80vh; margin: 0; }
-              .card { max-width: 540px; background: #0f172a; border: 1px solid #dc2626; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
-              h2 { color: #ef4444; margin-top: 0; font-size: 1.25rem; }
-              .badge { display: inline-block; padding: 4px 8px; border-radius: 4px; background: rgba(239,68,68,0.15); color: #fca5a5; font-family: monospace; font-size: 12px; margin-bottom: 12px; }
-              .desc { font-size: 13px; line-height: 1.5; color: #cbd5e1; margin-bottom: 16px; }
-              .steps { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 14px; font-size: 12px; line-height: 1.6; color: #94a3b8; text-align: left; margin-bottom: 16px; }
-              .steps strong { color: #f8fafc; }
-              .btn { display: inline-block; background: #2563eb; color: #fff; padding: 8px 16px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: 500; cursor: pointer; border: none; }
-              .btn-close { background: #334155; margin-left: 8px; }
+              body { background: #090d16; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 1.5rem; display: flex; align-items: center; justify-content: center; min-height: 85vh; margin: 0; }
+              .card { max-width: 560px; width: 100%; background: #0f172a; border: 1px solid #dc2626; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: left; }
+              h2 { color: #f87171; margin: 0 0 10px; font-size: 1.15rem; }
+              .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+              .badge { display: inline-block; padding: 3px 8px; border-radius: 4px; background: rgba(239,68,68,0.15); color: #fca5a5; font-family: monospace; font-size: 11px; }
+              .source-badge { display: inline-block; padding: 3px 8px; border-radius: 4px; background: rgba(59,130,246,0.15); color: #93c5fd; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+              .desc { font-size: 13px; line-height: 1.5; color: #cbd5e1; margin-bottom: 14px; }
+              .steps { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 14px; font-size: 12px; line-height: 1.6; color: #cbd5e1; margin-bottom: 14px; }
+              .steps ol { margin: 6px 0 0; padding-left: 18px; }
+              .steps li { margin-bottom: 4px; }
+              .exact-box { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 8px 10px; margin-top: 8px; font-family: monospace; font-size: 11px; color: #38bdf8; word-break: break-all; }
+              .exact-label { font-family: sans-serif; font-size: 10px; color: #94a3b8; text-transform: uppercase; display: block; margin-bottom: 4px; }
+              .btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+              .btn { display: inline-block; background: #2563eb; color: #fff; padding: 8px 14px; border-radius: 6px; text-decoration: none; font-size: 12px; font-weight: 500; cursor: pointer; border: none; }
+              .btn-secondary { background: #334155; color: #e2e8f0; }
             </style>
           </head>
           <body>
             <div class="card">
-              <h2>Gmail Authorization Denied</h2>
-              <div class="badge">${errCode}</div>
-              <div class="desc">${errDesc}</div>
-
-              ${isAccessDenied ? `
-              <div class="steps">
-                <strong>Why did Google return Error 403 access_denied?</strong><br>
-                When a Google Cloud OAuth App is in <em>Testing</em> status, Google strictly restricts access to designated Test Users only.<br><br>
-                <strong>Resolution Steps in Google Cloud Console:</strong><br>
-                1. Open <a href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" style="color:#60a5fa;">Google Cloud Console &rarr; OAuth consent screen</a>.<br>
-                2. Scroll down to <strong>Test users</strong> &rarr; click <strong>+ ADD USERS</strong>.<br>
-                3. Add <strong style="color:#38bdf8;">${currentUser.email}</strong> and save.<br>
-                4. In <a href="https://console.cloud.google.com/apis/library/gmail.googleapis.com" target="_blank" style="color:#60a5fa;">APIs & Library</a>, ensure <strong>Gmail API</strong> is <strong>ENABLED</strong>.<br>
-                5. Retry connecting. When prompted with "Google hasn't verified this app", click <strong>Advanced &rarr; Go to MailGuard AI (unsafe)</strong>.
+              <h2>${escapeHtml(classified.title)}</h2>
+              <div class="meta">
+                <span class="source-badge">Source: ${escapeHtml(classified.source === 'google' ? 'Google OAuth / API' : 'MailGuard Backend')}</span>
+                <span class="badge">Code: ${escapeHtml(classified.error)}</span>
               </div>
-              ` : `
+              <div class="desc">${escapeHtml(classified.description)}</div>
               <div class="steps">
-                <strong>Troubleshooting:</strong><br>
-                Please verify that your Google Cloud Project has the Gmail API enabled and that the authorized redirect URI matches this app.
+                <strong>How to fix this:</strong>
+                <ol>
+                  ${classified.resolution.map(step => `<li>${escapeHtml(step)}</li>`).join('')}
+                </ol>
+                ${classified.exactValue ? `
+                  <div class="exact-box">
+                    <span class="exact-label">${escapeHtml(classified.exactValueLabel || 'Required Value')}</span>
+                    ${escapeHtml(classified.exactValue)}
+                  </div>
+                ` : ''}
               </div>
-              `}
-
-              <button class="btn btn-close" onclick="window.close()">Close Window</button>
+              <div class="btn-row">
+                ${classified.consoleUrl ? `<a href="${escapeHtml(classified.consoleUrl)}" target="_blank" rel="noopener noreferrer" class="btn">${escapeHtml(classified.consoleLabel || 'Open Google Cloud Console')}</a>` : ''}
+                <a href="/connected-accounts" class="btn btn-secondary">Return to MailGuard AI</a>
+                <button class="btn btn-secondary" onclick="window.close()">Close Window</button>
+              </div>
             </div>
             <script>
               if (window.opener) {
                 window.opener.postMessage({
                   type: 'GMAIL_OAUTH_ERROR',
-                  error: '${errCode}',
-                  description: ${JSON.stringify(errDesc)}
-                }, '*');
+                  error: ${safeJsonForScript(classified.error)},
+                  title: ${safeJsonForScript(classified.title)},
+                  description: ${safeJsonForScript(classified.description)},
+                  source: ${safeJsonForScript(classified.source)},
+                  resolution: ${safeJsonForScript(classified.resolution)},
+                  consoleUrl: ${safeJsonForScript(classified.consoleUrl || '')},
+                  consoleLabel: ${safeJsonForScript(classified.consoleLabel || '')},
+                  exactValue: ${safeJsonForScript(classified.exactValue || '')},
+                  exactValueLabel: ${safeJsonForScript(classified.exactValueLabel || '')},
+                  httpStatus: ${safeJsonForScript(classified.httpStatus)}
+                }, ${safeJsonForScript(postMessageTargetOrigin)});
               }
             </script>
           </body>
         </html>
-      `);
-    }
+      `;
 
-    const hostHeader = req.get('host');
-    const expectedRedirectUri = getDefaultRedirectUri(hostHeader);
-    const statePresent = typeof state === 'string' && state.trim().length > 0;
+    if (error) {
+      const rawErrCode = Array.isArray(error) ? error[0] : error;
+      const rawErrDesc = Array.isArray(error_description) ? error_description[0] : error_description;
+      const classified = classifyGoogleOAuthError(rawErrCode, rawErrDesc, {
+        redirectUri: expectedRedirectUri,
+        expectedEmail: currentUser.email,
+        httpStatus: 403
+      });
+
+      lastOAuthDiagnostic = {
+        timestamp: new Date().toISOString(),
+        stage: 'auth_callback_error',
+        source: 'google',
+        errorCode: classified.error,
+        httpStatus: classified.httpStatus,
+        redirectUri: expectedRedirectUri,
+        hasCode: Boolean(normalizedCodeRaw),
+        callbackReceivedState,
+        summary: classified.title
+      };
+
+      console.warn(`[Gmail OAuth Callback] Google returned authorization error: ${classified.error} (source: google, queryKeys: ${JSON.stringify(queryKeys)})`);
+
+      return res.status(400).send(renderClassifiedErrorHtml(classified));
+    }
 
     // Strict CSRF State Validation & Atomic Consumption
     const stateValidation = validateAndConsumeOAuthState(state, expectedRedirectUri);
-    const matchingEntry = stateValidation.valid === true
+    const storedStateFound = stateValidation.valid === true
       ? true
       : (stateValidation.reason === 'consumed' || stateValidation.reason === 'expired');
 
+    const validationSucceeded = stateValidation.valid === true;
     const failureReason = stateValidation.valid === false ? stateValidation.reason : undefined;
 
-    // Safe diagnostic logging: never logs codes, tokens, client secrets, or full state values
-    console.log(`[Gmail OAuth State Check] statePresent: ${statePresent}, matchingEntry: ${matchingEntry}, ageMs: ${stateValidation.ageMs ?? 'unknown'}, valid: ${stateValidation.valid}${failureReason ? `, failureReason: ${failureReason}` : ''}`);
+    // Safe diagnostic logging: logs metadata only (never exposes secrets, state tokens, or auth codes)
+    console.log(`[Gmail OAuth Callback] callbackReceivedState: ${callbackReceivedState}, storedStateFound: ${storedStateFound}, validationSucceeded: ${validationSucceeded}${failureReason ? `, failureReason: ${failureReason}` : ''}, hasCode: ${Boolean(normalizedCodeRaw)}, stateType: ${stateType}, queryKeys: ${JSON.stringify(queryKeys)}, host: ${hostHeader || 'unknown'}`);
 
     if (stateValidation.valid === false) {
       const reason = stateValidation.reason;
       console.warn(`[Gmail OAuth Callback] Invalid or expired OAuth state parameter received (reason: ${reason}).`);
       const isExpired = reason === 'expired';
+      const isMissingDirect = reason === 'missing' && !normalizedCodeRaw;
+
       const userMessage = isExpired
         ? 'OAuth authorization session expired (must complete within 15 minutes). Please return to MailGuard AI and click Connect again.'
+        : isMissingDirect
+        ? 'OAuth state parameter missing from callback URL. The Google OAuth callback endpoint was accessed directly without an active authorization session. To connect your account, return to MailGuard AI and click "Authorize & Connect Gmail".'
         : reason === 'missing'
         ? 'OAuth state parameter missing from callback URL.'
         : reason === 'consumed'
         ? 'This OAuth authorization session was already completed and consumed. Please return to MailGuard AI and click Connect again.'
         : 'CSRF verification session expired or invalid state token. Please return to MailGuard AI and click Connect again.';
 
-      return res.status(400).send(`
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <title>OAuth Verification Failed - MailGuard AI</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-              body { background: #090d16; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 2rem; display: flex; align-items: center; justify-content: center; min-height: 80vh; margin: 0; }
-              .card { max-width: 520px; background: #0f172a; border: 1px solid #ef4444; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: left; }
-              h2 { color: #ef4444; margin-top: 0; font-size: 1.25rem; display: flex; align-items: center; gap: 8px; }
-              .badge { display: inline-block; padding: 3px 8px; border-radius: 4px; background: rgba(239,68,68,0.15); color: #fca5a5; font-family: monospace; font-size: 11px; margin-bottom: 12px; }
-              .desc { font-size: 13px; line-height: 1.5; color: #cbd5e1; margin-bottom: 16px; }
-              .steps { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; font-size: 12px; line-height: 1.6; color: #94a3b8; margin-bottom: 16px; }
-              .btn { display: inline-block; background: #2563eb; color: #fff; padding: 8px 16px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: 500; cursor: pointer; border: none; }
-            </style>
-          </head>
-          <body>
-            <div class="card">
-              <h2>OAuth State Verification Failed</h2>
-              <div class="badge">Error: ${reason}</div>
-              <div class="desc">${userMessage}</div>
-              <div class="steps">
-                <strong>What should you do?</strong><br>
-                1. Close this popup window.<br>
-                2. In MailGuard AI, ensure you click <strong>Authorize & Connect Gmail</strong> to initiate a fresh session.<br>
-                3. Complete the Google authorization prompt within 15 minutes.
-              </div>
-              <button class="btn" onclick="window.close()">Close Window</button>
-            </div>
-            <script>
-              if (window.opener) {
-                window.opener.postMessage({
-                  type: 'GMAIL_OAUTH_ERROR',
-                  error: '${reason}',
-                  description: ${JSON.stringify(userMessage)}
-                }, '*');
-              }
-            </script>
-          </body>
-        </html>
-      `);
+      const classified = classifyGoogleOAuthError(reason, userMessage, {
+        redirectUri: expectedRedirectUri,
+        expectedEmail: currentUser.email,
+        httpStatus: 400
+      });
+
+      lastOAuthDiagnostic = {
+        timestamp: new Date().toISOString(),
+        stage: 'state_validation',
+        source: 'backend',
+        errorCode: reason,
+        httpStatus: 400,
+        redirectUri: expectedRedirectUri,
+        hasCode: Boolean(normalizedCodeRaw),
+        callbackReceivedState,
+        summary: classified.title
+      };
+
+      return res.status(400).send(renderClassifiedErrorHtml(classified));
     }
 
     const stateEntry = stateValidation.entry;
     const { userId } = stateEntry;
-
-    const normalizedCode = (typeof code === 'string')
-      ? code.trim()
-      : (Array.isArray(code) && typeof code[0] === 'string' ? code[0].trim() : '');
+    const normalizedCode = normalizedCodeRaw;
 
     if (!normalizedCode) {
-      return res.status(400).send('Authorization code missing.');
+      const classified = classifyGoogleOAuthError('missing_code', 'Authorization code missing from Google callback.', {
+        redirectUri: expectedRedirectUri,
+        expectedEmail: currentUser.email,
+        httpStatus: 400
+      });
+      return res.status(400).send(renderClassifiedErrorHtml(classified));
     }
 
     try {
-      const hostHeader = req.get('host');
-      const redirectUri = stateEntry.redirectUri || getDefaultRedirectUri(hostHeader);
+      const redirectUri = stateEntry.redirectUri || expectedRedirectUri;
 
       console.log(`[Gmail OAuth Callback] Exchanging authorization code using redirectUri: ${redirectUri}`);
       const tokens = await exchangeCodeForTokens(normalizedCode, redirectUri);
       userGmailTokens[userId] = tokens;
+      userGmailRedirectUris[userId] = redirectUri;
 
       const client = getAuthenticatedGmailClient(tokens, redirectUri);
       const profile = await getGmailProfile(client);
@@ -413,6 +554,18 @@ async function startServer() {
         emailSourcesSummary: computeEmailSourcesSummary(accountThreats[connectedEmail] || [])
       };
 
+      lastOAuthDiagnostic = {
+        timestamp: new Date().toISOString(),
+        stage: 'success',
+        source: 'google',
+        errorCode: null,
+        httpStatus: 200,
+        redirectUri,
+        hasCode: true,
+        callbackReceivedState: true,
+        summary: `Connected ${profile.emailAddress}`
+      };
+
       console.log(`[Gmail OAuth Callback] Successfully connected Gmail account: ${profile.emailAddress}`);
 
       res.send(`
@@ -421,11 +574,11 @@ async function startServer() {
           <head><title>Gmail Connected Successfully</title></head>
           <body style="background:#090d16;color:#e2e8f0;font-family:sans-serif;padding:3rem;text-align:center;">
             <h2 style="color:#22c55e;">Gmail Account Authorized & Connected!</h2>
-            <p>Connected Account: <strong style="color:#38bdf8;">${profile.emailAddress}</strong></p>
+            <p>Connected Account: <strong style="color:#38bdf8;">${escapeHtml(profile.emailAddress)}</strong></p>
             <p style="color:#94a3b8;font-size:12px;">Syncing real messages and returning to MailGuard AI...</p>
             <script>
               if (window.opener) {
-                window.opener.postMessage({ type: 'GMAIL_OAUTH_SUCCESS', email: '${profile.emailAddress}' }, '*');
+                window.opener.postMessage({ type: 'GMAIL_OAUTH_SUCCESS', email: ${safeJsonForScript(profile.emailAddress)} }, ${safeJsonForScript(postMessageTargetOrigin)});
                 setTimeout(() => window.close(), 1500);
               } else {
                 window.location.href = '/connected-accounts?status=success';
@@ -435,41 +588,35 @@ async function startServer() {
         </html>
       `);
     } catch (err: any) {
-      console.error('[Gmail OAuth Callback Error] Failed exchanging code or fetching profile:', err?.message || err);
-      const isApiDisabled = (err?.message || '').includes('Gmail API has not been used') || (err?.message || '').includes('disabled');
+      const extracted = extractGoogleApiError(err);
+      const redirectUri = stateEntry.redirectUri || expectedRedirectUri;
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri,
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
 
-      res.status(500).send(`
-        <!DOCTYPE html>
-        <html>
-          <head><title>Gmail Authorization Error</title></head>
-          <body style="background:#090d16;color:#e2e8f0;font-family:sans-serif;padding:2rem;text-align:center;">
-            <div style="max-width:520px;margin:0 auto;background:#0f172a;border:1px solid #ef4444;border-radius:12px;padding:24px;text-align:left;">
-              <h2 style="color:#ef4444;margin-top:0;">Failed to Complete Gmail Connection</h2>
-              <p style="font-size:13px;color:#cbd5e1;">${err?.message || 'Token exchange failed.'}</p>
-              ${isApiDisabled ? `
-                <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px;font-size:12px;color:#94a3b8;margin-top:12px;">
-                  <strong style="color:#f8fafc;">Gmail API Not Enabled:</strong><br>
-                  Please navigate to Google Cloud Console &rarr; APIs & Services &rarr; Library &rarr; Search "Gmail API" &rarr; click <strong>Enable</strong>.
-                </div>
-              ` : ''}
-              <div style="margin-top:16px;">
-                <button onclick="window.close()" style="background:#334155;color:#fff;padding:8px 16px;border-radius:6px;border:none;cursor:pointer;">Close Window</button>
-              </div>
-            </div>
-            <script>
-              if (window.opener) {
-                window.opener.postMessage({
-                  type: 'GMAIL_OAUTH_ERROR',
-                  error: 'token_exchange_failed',
-                  description: ${JSON.stringify(err?.message || 'Token exchange failed')}
-                }, '*');
-              }
-            </script>
-          </body>
-        </html>
-      `);
+      lastOAuthDiagnostic = {
+        timestamp: new Date().toISOString(),
+        stage: 'token_exchange',
+        source: classified.source === 'google' ? 'google' : 'backend',
+        errorCode: classified.error,
+        httpStatus: classified.httpStatus,
+        redirectUri,
+        hasCode: true,
+        callbackReceivedState: true,
+        summary: classified.title
+      };
+
+      console.error(`[Gmail OAuth Callback Error] source=${classified.source} code=${classified.error} status=${classified.httpStatus}: ${classified.description}`);
+
+      // Avoid 502/503/504 because AI Studio's Nginx proxy intercepts those status codes
+      const responseStatus = [502, 503, 504].includes(classified.httpStatus) ? 500 : classified.httpStatus;
+      res.status(responseStatus).send(renderClassifiedErrorHtml(classified));
     }
-  });
+  };
+
+  app.get(['/api/gmail/oauth/callback', '/api/gmail/oauth/callback/'], handleGmailOAuthCallback);
 
 
   app.get('/api/gmail/profile', async (req, res) => {
@@ -479,11 +626,25 @@ async function startServer() {
     }
 
     try {
-      const client = getAuthenticatedGmailClient(tokens);
+      const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
       const profile = await getGmailProfile(client);
       res.json({ profile });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to fetch Gmail profile' });
+      const extracted = extractGoogleApiError(err);
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri: userGmailRedirectUris[currentUser.id] || getDefaultRedirectUri(req.get('host')),
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
+      res.status(classified.httpStatus >= 400 && classified.httpStatus < 500 ? classified.httpStatus : 500).json({
+        error: classified.description,
+        errorCode: classified.error,
+        source: classified.source,
+        title: classified.title,
+        resolution: classified.resolution,
+        consoleUrl: classified.consoleUrl,
+        consoleLabel: classified.consoleLabel
+      });
     }
   });
 
@@ -494,13 +655,27 @@ async function startServer() {
     }
 
     try {
-      const client = getAuthenticatedGmailClient(tokens);
+      const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
       const source = ((req.query.source as string) || 'INBOX').toUpperCase() as EmailSource;
       const limit = Math.min(parseInt(req.query.limit as string) || 30, 30);
       const { emails } = await fetchMessagesForSource(client, source, limit);
       res.json({ messages: emails });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to list Gmail messages' });
+      const extracted = extractGoogleApiError(err);
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri: userGmailRedirectUris[currentUser.id] || getDefaultRedirectUri(req.get('host')),
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
+      res.status(classified.httpStatus >= 400 && classified.httpStatus < 500 ? classified.httpStatus : 500).json({
+        error: classified.description,
+        errorCode: classified.error,
+        source: classified.source,
+        title: classified.title,
+        resolution: classified.resolution,
+        consoleUrl: classified.consoleUrl,
+        consoleLabel: classified.consoleLabel
+      });
     }
   });
 
@@ -517,7 +692,7 @@ async function startServer() {
     const limit = Math.min(parseInt(req.query.limit as string) || 10, 30);
 
     try {
-      const client = getAuthenticatedGmailClient(tokens);
+      const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
       const result = await fetchMessagesForSource(client, source, limit);
       res.json({
         success: true,
@@ -537,7 +712,21 @@ async function startServer() {
         }))
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to test message retrieval' });
+      const extracted = extractGoogleApiError(err);
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri: userGmailRedirectUris[currentUser.id] || getDefaultRedirectUri(req.get('host')),
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
+      res.status(classified.httpStatus >= 400 && classified.httpStatus < 500 ? classified.httpStatus : 500).json({
+        error: classified.description,
+        errorCode: classified.error,
+        source: classified.source,
+        title: classified.title,
+        resolution: classified.resolution,
+        consoleUrl: classified.consoleUrl,
+        consoleLabel: classified.consoleLabel
+      });
     }
   });
 
@@ -548,11 +737,25 @@ async function startServer() {
     }
 
     try {
-      const client = getAuthenticatedGmailClient(tokens);
+      const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
       const email = await getNormalizedMessageById(client, req.params.id);
       res.json({ email });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to retrieve Gmail message' });
+      const extracted = extractGoogleApiError(err);
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri: userGmailRedirectUris[currentUser.id] || getDefaultRedirectUri(req.get('host')),
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
+      res.status(classified.httpStatus >= 400 && classified.httpStatus < 500 ? classified.httpStatus : 500).json({
+        error: classified.description,
+        errorCode: classified.error,
+        source: classified.source,
+        title: classified.title,
+        resolution: classified.resolution,
+        consoleUrl: classified.consoleUrl,
+        consoleLabel: classified.consoleLabel
+      });
     }
   });
 
@@ -565,7 +768,7 @@ async function startServer() {
     }
 
     try {
-      const client = getAuthenticatedGmailClient(tokens);
+      const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
       const profile = await getGmailProfile(client);
       const connectedEmail = profile.emailAddress.toLowerCase();
 
@@ -765,9 +968,23 @@ async function startServer() {
         account: gmailState
       });
     } catch (err: any) {
-      console.error('Failed during /api/gmail/analyze-recent:', err);
-      res.status(500).json({
-        error: err.message || 'Failed to fetch and analyze Gmail messages.'
+      const extracted = extractGoogleApiError(err);
+      const classified = classifyGoogleOAuthError(extracted.code, extracted.message, {
+        redirectUri: userGmailRedirectUris[currentUser.id] || getDefaultRedirectUri(req.get('host')),
+        expectedEmail: currentUser.email,
+        httpStatus: extracted.httpStatus
+      });
+      console.error(`Failed during /api/gmail/analyze-recent: source=${classified.source} code=${classified.error} status=${classified.httpStatus}: ${classified.description}`);
+      res.status(classified.httpStatus >= 400 && classified.httpStatus < 500 ? classified.httpStatus : 500).json({
+        error: classified.description,
+        errorCode: classified.error,
+        source: classified.source,
+        title: classified.title,
+        resolution: classified.resolution,
+        consoleUrl: classified.consoleUrl,
+        consoleLabel: classified.consoleLabel,
+        exactValue: classified.exactValue,
+        exactValueLabel: classified.exactValueLabel
       });
     }
   });
@@ -780,6 +997,7 @@ async function startServer() {
 
   app.post('/api/gmail/disconnect', async (req, res) => {
     delete userGmailTokens[currentUser.id];
+    delete userGmailRedirectUris[currentUser.id];
     gmailState = {
       isConnected: false,
       email: undefined,
@@ -797,6 +1015,7 @@ async function startServer() {
 
   app.delete('/api/gmail/disconnect', async (req, res) => {
     delete userGmailTokens[currentUser.id];
+    delete userGmailRedirectUris[currentUser.id];
     gmailState = {
       isConnected: false,
       email: undefined,
@@ -879,7 +1098,7 @@ async function startServer() {
       }
 
       try {
-        const client = getAuthenticatedGmailClient(tokens);
+        const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
         await moveGmailMessageToSpam(client, rawGmailId);
         console.log(`[Gmail API] Successfully moved message ${rawGmailId} to SPAM (quarantine).`);
       } catch (err: any) {
@@ -926,7 +1145,7 @@ async function startServer() {
       }
 
       try {
-        const client = getAuthenticatedGmailClient(tokens);
+        const client = getAuthenticatedGmailClient(tokens, userGmailRedirectUris[currentUser.id]);
         await markGmailMessageSafe(client, rawGmailId);
         console.log(`[Gmail API] Successfully marked message ${rawGmailId} as SAFE (restored to INBOX, removed SPAM).`);
       } catch (err: any) {
@@ -1114,15 +1333,20 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`MailGuard AI server running on http://0.0.0.0:${PORT}`);
+    console.log(`MailGuard AI server running at http://localhost:${PORT} (listening on 0.0.0.0:${PORT})`);
     const hasClientId = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_ID.trim().length > 0 && !process.env.GOOGLE_CLIENT_ID.includes('YOUR_'));
     const hasClientSecret = !!(process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_CLIENT_SECRET.trim().length > 0 && !process.env.GOOGLE_CLIENT_SECRET.includes('YOUR_'));
     const hasRedirectUri = !!(process.env.GOOGLE_REDIRECT_URI && process.env.GOOGLE_REDIRECT_URI.trim().length > 0 && !process.env.GOOGLE_REDIRECT_URI.includes('YOUR_'));
+    const hasGeminiKey = isGeminiConfigured();
     console.log(`[Startup Config Check] GOOGLE_CLIENT_ID: ${hasClientId ? 'DETECTED' : 'NOT DETECTED'}`);
     console.log(`[Startup Config Check] GOOGLE_CLIENT_SECRET: ${hasClientSecret ? 'DETECTED' : 'NOT DETECTED'}`);
-    console.log(`[Startup Config Check] GOOGLE_REDIRECT_URI: ${hasRedirectUri ? 'DETECTED (Using ' + (process.env.GOOGLE_REDIRECT_URI || 'default localhost:3000 callback') + ')' : 'NOT DETECTED'}`);
+    console.log(`[Startup Config Check] GOOGLE_REDIRECT_URI: ${hasRedirectUri ? 'DETECTED (Using ' + process.env.GOOGLE_REDIRECT_URI!.trim() + ')' : 'NOT DETECTED (Defaulting to http://localhost:' + PORT + '/api/gmail/oauth/callback)'}`);
+    console.log(`[Startup Config Check] GEMINI_API_KEY: ${hasGeminiKey ? 'DETECTED' : 'NOT DETECTED'} (models: ${GEMINI_PRIMARY_MODEL}, ${GEMINI_FALLBACK_MODEL})`);
     if (!hasClientId || !hasClientSecret) {
       console.log(`[Action Required] To enable real Gmail OAuth, paste your Google Client ID and Secret into the .env file and restart the dev server.`);
+    }
+    if (!hasGeminiKey) {
+      console.log(`[Action Required] GEMINI_API_KEY not detected. AI explanations will use the deterministic rule-based fallback until configured.`);
     }
   });
 }

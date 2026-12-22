@@ -11,9 +11,14 @@ export function getAuthenticatedGmailClient(tokens: StoredTokens, redirectUriOve
   oauth2Client.setCredentials(tokens);
 
   // Automatically capture refreshed access tokens emitted by google-auth-library
+  // without clobbering an existing refresh_token with undefined.
   oauth2Client.on('tokens', (newTokens) => {
-    if (tokens) {
-      Object.assign(tokens, newTokens);
+    if (tokens && newTokens) {
+      if (newTokens.access_token !== undefined) tokens.access_token = newTokens.access_token;
+      if (newTokens.refresh_token !== undefined) tokens.refresh_token = newTokens.refresh_token;
+      if (newTokens.scope !== undefined) tokens.scope = newTokens.scope;
+      if (newTokens.token_type !== undefined) tokens.token_type = newTokens.token_type;
+      if (newTokens.expiry_date !== undefined) tokens.expiry_date = newTokens.expiry_date;
     }
   });
 

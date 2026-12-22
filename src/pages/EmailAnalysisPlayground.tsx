@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Sparkles, Play, Cpu, ShieldAlert, CheckCircle, ArrowRight, RefreshCw, AlertTriangle, PlusCircle } from 'lucide-react';
 import { NormalizedEmail, ThreatAnalysis } from '../types';
-import { DEMO_EMAILS } from '../../server/data/demoEmails';
+import { DEMO_EMAILS } from '../data/demoEmails';
 import { ThreatSeverityBadge } from '../components/ThreatSeverityBadge';
 import { ThreatCategoryBadge } from '../components/ThreatCategoryBadge';
 import { playThreatAlertSound } from '../utils/sound';

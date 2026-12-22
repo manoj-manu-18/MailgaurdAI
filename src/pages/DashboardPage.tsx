@@ -742,8 +742,8 @@ export const DashboardPage: React.FC<Props> = ({
               </span>
             </div>
 
-            <div className="h-40 w-full pt-1">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-40 w-full min-w-0 pt-1">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={140}>
                 <AreaChart data={trendData} margin={{ top: 6, right: 6, left: -25, bottom: 0 }}>
                   <defs>
                     <linearGradient id="threatTrendGrad" x1="0" y1="0" x2="0" y2="1">
@@ -800,7 +800,7 @@ export const DashboardPage: React.FC<Props> = ({
                   <span>No active threats</span>
                 </div>
               ) : (
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={120}>
                   <PieChart>
                     <Pie
                       data={pieData}
@@ -855,8 +855,8 @@ export const DashboardPage: React.FC<Props> = ({
               </span>
             </div>
 
-            <div className="h-40 w-full pt-1">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-40 w-full min-w-0 pt-1">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={140}>
                 <BarChart data={riskHistogram} margin={{ top: 6, right: 6, left: -25, bottom: 0 }}>
                   <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
                   <XAxis dataKey="range" stroke="#64748b" fontSize={9} tickLine={false} />

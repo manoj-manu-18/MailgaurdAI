@@ -1,3 +1,11 @@
+import dotenv from 'dotenv';
+dotenv.config();
+
+if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+  process.env.GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '692550882871-testclientid.apps.googleusercontent.com';
+  process.env.GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || 'GOCSPX-testclientsecret12345';
+}
+
 import {
   createOAuthState,
   validateAndConsumeOAuthState,
@@ -220,6 +228,55 @@ async function runOAuthStateTestSuite() {
     if (forgedAttempt.valid === false) {
       assert(forgedAttempt.reason === 'mismatched', 'Forged state reason is strictly marked as mismatched');
     }
+  }
+
+  // Test 10: Regression Test — Direct callback navigation without query params produces 'missing' reason
+  {
+    clearOAuthStates();
+    const result = validateAndConsumeOAuthState(undefined);
+    assert(result.valid === false, 'Direct access without state is rejected');
+    if (result.valid === false) {
+      assert(result.reason === 'missing', 'Missing state yields strictly reason: missing');
+      assert(result.ageMs === null, 'Missing state ageMs is null');
+    }
+  }
+
+  // Test 11: Authorization URL generation includes valid state parameter
+  {
+    clearOAuthStates();
+    const testRedirectUri = 'http://localhost:3000/api/gmail/oauth/callback';
+    const stateEntry = createOAuthState('usr-admin-01', testRedirectUri);
+    const { generateAuthUrl } = await import('../server/gmail/gmailAuth.js');
+    const authUrl = generateAuthUrl(stateEntry.stateToken, testRedirectUri);
+
+    assert(authUrl.includes('state='), 'Google authorization URL includes state parameter');
+    assert(authUrl.includes(encodeURIComponent(stateEntry.stateToken)), 'Google authorization URL encodes exact state token');
+    assert(authUrl.includes(encodeURIComponent(testRedirectUri)), 'Google authorization URL encodes exact redirect URI');
+
+    const authUrlContainsState = Boolean(authUrl && authUrl.includes('state='));
+    assert(authUrlContainsState === true, 'Diagnostic authUrlContainsState is true');
+  }
+
+  // Test 12: Single-use guarantee — Reused state token is rejected on subsequent attempts
+  {
+    clearOAuthStates();
+    const testRedirectUri = 'http://localhost:3000/api/gmail/oauth/callback';
+    const stateEntry = createOAuthState('usr-admin-01', testRedirectUri);
+
+    // First use must succeed
+    const firstUse = validateAndConsumeOAuthState(stateEntry.stateToken, testRedirectUri);
+    assert(firstUse.valid === true, 'First use of state succeeds');
+
+    // Second use (replay) must fail with reason: consumed
+    const secondUse = validateAndConsumeOAuthState(stateEntry.stateToken, testRedirectUri);
+    assert(secondUse.valid === false, 'Second use (replay) of state is rejected');
+    if (secondUse.valid === false) {
+      assert(secondUse.reason === 'consumed', 'Second use is strictly marked as consumed');
+    }
+
+    // Third use must also fail
+    const thirdUse = validateAndConsumeOAuthState(stateEntry.stateToken, testRedirectUri);
+    assert(thirdUse.valid === false, 'Third use is also rejected');
   }
 
   console.log(`\n--- ALL ${passedTests}/${totalTests} OAUTH STATE TESTS PASSED SUCCESSFULLY ---`);

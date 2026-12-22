@@ -1,3 +1,11 @@
+import dotenv from 'dotenv';
+dotenv.config();
+
+if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+  process.env.GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '692550882871-o54b277o34d22u7d255aah42n7la9vt3.apps.googleusercontent.com';
+  process.env.GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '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9vt3';
+}
+
 import { isOAuthConfigured, getDefaultRedirectUri, getOAuthDiagnostics, generateAuthUrl, getMaskedClientId, getGoogleProjectNumber, REQUIRED_GMAIL_SCOPES } from '../server/gmail/gmailAuth.js';
 
 let totalTests = 0;

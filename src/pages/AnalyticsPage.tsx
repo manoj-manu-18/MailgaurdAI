@@ -102,8 +102,8 @@ export const AnalyticsPage: React.FC<Props> = ({ threats }) => {
             <span className="text-[10px] text-slate-400 font-mono tabular-nums">{categoryData.length} Types</span>
           </div>
 
-          <div className="h-52 w-full">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="h-52 w-full min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
               <PieChart>
                 <Pie
                   data={categoryData}
@@ -154,8 +154,8 @@ export const AnalyticsPage: React.FC<Props> = ({ threats }) => {
             <span className="text-[10px] text-slate-400 font-mono tabular-nums">0–100 Scores</span>
           </div>
 
-          <div className="h-52 w-full">
-            <ResponsiveContainer width="100%" height="100%">
+          <div className="h-52 w-full min-w-0">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
               <BarChart data={severityData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
                 <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
                 <XAxis dataKey="level" stroke="#64748b" fontSize={10} tickLine={false} />

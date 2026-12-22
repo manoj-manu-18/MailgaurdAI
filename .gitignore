@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.mailguard_oauth_states.json
+.mailguard_*.json
+mailguard_oauth_states.json*

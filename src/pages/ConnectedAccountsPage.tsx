@@ -3,13 +3,27 @@ import { Mail, ShieldCheck, CheckCircle2, RefreshCw, Unlink, Lock, AlertTriangle
 import { motion, AnimatePresence } from 'motion/react';
 import { GmailAccountState, ThreatAnalysis } from '../types';
 import { AnimatedCounter } from '../components/AnimatedCounter';
+import { copyTextSafely, isEmbeddedPreview, isOriginMismatch } from '../utils/runtimeEnv';
+
+interface OAuthErrorInfo {
+  error: string;
+  description: string;
+  title?: string;
+  source?: 'google' | 'backend' | 'browser';
+  resolution?: string[];
+  consoleUrl?: string;
+  consoleLabel?: string;
+  exactValue?: string;
+  exactValueLabel?: string;
+  httpStatus?: number;
+}
 
 interface Props {
   account: GmailAccountState | null;
   onConnect: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onAnalyzeRecent?: (scope?: 'INBOX' | 'SPAM' | 'ALL') => Promise<{ success: boolean; count?: number; threats?: ThreatAnalysis[]; error?: string }>;
-  oauthError?: { error: string; description: string } | null;
+  oauthError?: OAuthErrorInfo | null;
   onClearOAuthError?: () => void;
 }
 
@@ -25,8 +39,23 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
     projectNumber: string | null;
     effectiveRedirectUri: string;
     effectiveOrigin: string;
+    redirectUriSource?: string;
+    appUrlConfigured?: boolean;
+    appUrlOrigin?: string | null;
+    redirectUriMatchesAppUrl?: boolean | null;
     requiredScopes: string[];
     expectedEmail?: string;
+    lastOAuthDiagnostic?: {
+      timestamp: string;
+      stage: string;
+      source: 'google' | 'backend';
+      errorCode: string | null;
+      httpStatus: number;
+      redirectUri: string;
+      hasCode: boolean;
+      callbackReceivedState: boolean;
+      summary: string;
+    } | null;
   } | null>(null);
 
   useEffect(() => {
@@ -34,12 +63,16 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
       .then(res => res.json())
       .then(data => setDiagnostics(data))
       .catch(err => console.warn('Could not load OAuth diagnostics:', err));
-  }, []);
+  }, [oauthError, account?.isConnected]);
 
-  const copyToClipboard = (text: string, fieldId: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedField(fieldId);
-    setTimeout(() => setCopiedField(null), 2000);
+  const inEmbeddedPreview = isEmbeddedPreview();
+
+  const copyToClipboard = async (text: string, fieldId: string) => {
+    const ok = await copyTextSafely(text);
+    if (ok) {
+      setCopiedField(fieldId);
+      setTimeout(() => setCopiedField(null), 2000);
+    }
   };
 
   const handleConnectClick = async () => {
@@ -163,25 +196,77 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
         <motion.div
           initial={{ opacity: 0, y: -4 }}
           animate={{ opacity: 1, y: 0 }}
-          className="p-3.5 bg-rose-950/40 border border-rose-800/60 rounded-lg text-xs space-y-2 text-rose-200"
+          className="p-3.5 bg-rose-950/40 border border-rose-800/60 rounded-lg text-xs space-y-2.5 text-rose-200"
         >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-2 text-rose-300 font-semibold text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-rose-300 font-semibold text-xs">
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-              <span>Google OAuth Connection Failed ({oauthError.error})</span>
+              <span>{oauthError.title || `Google OAuth Connection Failed (${oauthError.error})`}</span>
+              <span className="px-1.5 py-0.5 rounded bg-rose-900/50 border border-rose-700/60 font-mono text-[10px] text-rose-200">
+                {oauthError.error}
+              </span>
+              {oauthError.source && (
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase border ${
+                  oauthError.source === 'google'
+                    ? 'bg-amber-950/50 border-amber-700/60 text-amber-300'
+                    : oauthError.source === 'browser'
+                    ? 'bg-sky-950/50 border-sky-700/60 text-sky-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-300'
+                }`}>
+                  {oauthError.source === 'google' ? 'Google Cloud / OAuth' : oauthError.source === 'browser' ? 'Browser Policy' : 'Backend'}
+                </span>
+              )}
             </div>
             {onClearOAuthError && (
               <button
                 onClick={onClearOAuthError}
-                className="text-[11px] text-rose-400 hover:text-rose-200 cursor-pointer font-medium"
+                className="text-[11px] text-rose-400 hover:text-rose-200 cursor-pointer font-medium shrink-0"
               >
                 Dismiss
               </button>
             )}
           </div>
-          <p className="text-slate-300 text-[11px] leading-relaxed">
+          <p className="text-slate-200 text-[11px] leading-relaxed">
             {oauthError.description}
           </p>
+          {oauthError.resolution && oauthError.resolution.length > 0 && (
+            <div className="p-2.5 bg-slate-950/60 border border-rose-900/50 rounded space-y-1.5">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300 block">
+                Recommended Fix
+              </span>
+              <ol className="list-decimal list-inside text-[11px] text-slate-300 space-y-1 leading-relaxed">
+                {oauthError.resolution.map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+            </div>
+          )}
+          {oauthError.exactValue && (
+            <div className="p-2 bg-slate-950/70 border border-slate-800 rounded flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-[10px] text-slate-400 block">{oauthError.exactValueLabel || 'Exact Value Required'}</span>
+                <span className="font-mono text-[10px] text-sky-300 break-all">{oauthError.exactValue}</span>
+              </div>
+              <button
+                onClick={() => copyToClipboard(oauthError.exactValue!, 'oauthErrorExact')}
+                className="inline-flex items-center space-x-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-blue-300 hover:text-white text-[10px] shrink-0 cursor-pointer"
+              >
+                {copiedField === 'oauthErrorExact' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedField === 'oauthErrorExact' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+          )}
+          {oauthError.consoleUrl && (
+            <a
+              href={oauthError.consoleUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center space-x-1.5 text-[11px] font-medium text-blue-300 hover:text-blue-200 underline"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>{oauthError.consoleLabel || 'Open Google Cloud Console'}</span>
+            </a>
+          )}
         </motion.div>
       )}
 
@@ -368,31 +453,31 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                   <div className="grid grid-cols-3 sm:grid-cols-7 gap-2 text-center text-xs">
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Retrieved</div>
-                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.retrieved}</div>
+                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.retrievedCount}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Analysed</div>
-                      <div className="font-mono font-bold text-blue-400">{account.analysisRunStats.analyzed}</div>
+                      <div className="font-mono font-bold text-blue-400">{account.analysisRunStats.analyzedCount}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Threats</div>
-                      <div className="font-mono font-bold text-rose-400">{account.analysisRunStats.threats}</div>
+                      <div className="font-mono font-bold text-rose-400">{account.analysisRunStats.threatsDetectedCount}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Safe</div>
-                      <div className="font-mono font-bold text-emerald-400">{account.analysisRunStats.safe}</div>
+                      <div className="font-mono font-bold text-emerald-400">{account.analysisRunStats.safeCount}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Failed</div>
-                      <div className="font-mono font-bold text-amber-400">{account.analysisRunStats.failed}</div>
+                      <div className="font-mono font-bold text-amber-400">{account.analysisRunStats.failedCount}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Inbox</div>
-                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.inbox}</div>
+                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.inboxRetrieved}</div>
                     </div>
                     <div className="p-2 bg-[#0d121c] rounded border border-slate-800">
                       <div className="text-[10px] text-slate-400">Spam</div>
-                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.spam}</div>
+                      <div className="font-mono font-bold text-slate-200">{account.analysisRunStats.spamRetrieved}</div>
                     </div>
                   </div>
                 </div>
@@ -412,7 +497,7 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
 
               {/* Real Google Cloud Console OAuth 2.0 Integration & 403 Diagnostics */}
               <div className="p-4 bg-[#0a0f1d] border border-blue-900/40 rounded-lg text-xs space-y-3">
-                <div className="flex items-center justify-between pb-2 border-b border-blue-900/30">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-blue-900/30">
                   <div className="flex items-center space-x-2 text-blue-300 font-semibold">
                     <HelpCircle className="w-4 h-4 text-blue-400" />
                     <span>Google Cloud Console OAuth 2.0 Integration & 403 Diagnostics</span>
@@ -422,13 +507,81 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                   </span>
                 </div>
 
+                {/* Active Client ID & Origin Match Status */}
+                {diagnostics && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                    <div className="px-2.5 py-1.5 bg-[#080c14] border border-slate-800 rounded flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Active Client ID:</span>
+                      <span className="font-mono text-[10px] text-slate-200 truncate" title={diagnostics.clientIdMasked}>
+                        {diagnostics.clientIdMasked}
+                      </span>
+                    </div>
+                    <div className="px-2.5 py-1.5 bg-[#080c14] border border-slate-800 rounded flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Redirect URI Source:</span>
+                      <span className="font-mono text-[10px] text-emerald-300">
+                        {diagnostics.redirectUriSource || 'AUTO'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {inEmbeddedPreview && (
+                  <div className="p-2.5 bg-sky-950/35 border border-sky-800/60 rounded text-[11px] text-sky-100 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-start space-x-2 min-w-0 flex-1">
+                      <ExternalLink className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <span className="font-semibold text-sky-300 block">Embedded Preview Mode Detected</span>
+                        <p className="text-[10px] leading-relaxed text-sky-100/90">
+                          All dashboard, threat analysis, and API features work here. Because browsers restrict Google OAuth popups inside embedded iframes, open the hosted app in a normal Chrome tab to connect your real Gmail account.
+                        </p>
+                      </div>
+                    </div>
+                    {diagnostics?.effectiveOrigin && (
+                      <a
+                        href={`${diagnostics.effectiveOrigin}/connected-accounts`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-sky-600/25 border border-sky-500/40 text-sky-200 hover:bg-sky-600/40 text-[10px] font-medium shrink-0"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>Open Hosted App</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                {typeof window !== 'undefined' && diagnostics?.effectiveOrigin && isOriginMismatch(diagnostics.effectiveOrigin) && (
+                  <div className="p-2.5 bg-amber-950/40 border border-amber-700/60 rounded text-[11px] text-amber-200 flex items-start space-x-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <span className="font-semibold text-amber-300 block">Origin Mismatch Detected</span>
+                      <p className="text-[10px] leading-relaxed text-amber-100/90">
+                        Current browser origin (<span className="font-mono">{window.location.origin}</span>) differs from configured OAuth origin (<span className="font-mono">{diagnostics.effectiveOrigin}</span>). Open the app on <span className="font-mono">{diagnostics.effectiveOrigin}</span> so popup postMessage completion succeeds.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {diagnostics?.lastOAuthDiagnostic && diagnostics.lastOAuthDiagnostic.stage !== 'success' && (
+                  <div className="p-2.5 bg-rose-950/25 border border-rose-900/50 rounded text-[11px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-semibold text-rose-300">Last Callback Result:</span>{' '}
+                      <span className="font-mono text-[10px]">{diagnostics.lastOAuthDiagnostic.errorCode || diagnostics.lastOAuthDiagnostic.stage}</span>{' '}
+                      <span className="text-[10px] text-slate-400">({diagnostics.lastOAuthDiagnostic.source === 'google' ? 'from Google' : 'from Backend'})</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      {new Date(diagnostics.lastOAuthDiagnostic.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                )}
+
                 {/* Copyable Redirect URI & Origin */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   <div className="p-2.5 bg-[#080c14] border border-slate-800 rounded space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-slate-400">
                       <span>Authorized Redirect URI:</span>
                       <button
-                        onClick={() => copyToClipboard(diagnostics?.effectiveRedirectUri || 'https://ais-dev-3zwzb57zfek2buufbdgyym-655967031157.asia-southeast1.run.app/api/gmail/oauth/callback', 'redirectUri')}
+                        onClick={() => copyToClipboard(diagnostics?.effectiveRedirectUri || (typeof window !== 'undefined' ? `${window.location.origin}/api/gmail/oauth/callback` : 'http://localhost:3000/api/gmail/oauth/callback'), 'redirectUri')}
                         className="inline-flex items-center space-x-1 text-blue-400 hover:text-blue-300 text-[10px] cursor-pointer"
                       >
                         {copiedField === 'redirectUri' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -436,7 +589,7 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                       </button>
                     </div>
                     <div className="font-mono text-[10px] text-slate-200 break-all select-all bg-slate-950/60 p-1.5 rounded border border-slate-800/60">
-                      {diagnostics?.effectiveRedirectUri || 'https://ais-dev-3zwzb57zfek2buufbdgyym-655967031157.asia-southeast1.run.app/api/gmail/oauth/callback'}
+                      {diagnostics?.effectiveRedirectUri || (typeof window !== 'undefined' ? `${window.location.origin}/api/gmail/oauth/callback` : 'http://localhost:3000/api/gmail/oauth/callback')}
                     </div>
                   </div>
 
@@ -444,7 +597,7 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                     <div className="flex items-center justify-between text-[11px] text-slate-400">
                       <span>Authorized JavaScript Origin:</span>
                       <button
-                        onClick={() => copyToClipboard(diagnostics?.effectiveOrigin || 'https://ais-dev-3zwzb57zfek2buufbdgyym-655967031157.asia-southeast1.run.app', 'origin')}
+                        onClick={() => copyToClipboard(diagnostics?.effectiveOrigin || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000'), 'origin')}
                         className="inline-flex items-center space-x-1 text-blue-400 hover:text-blue-300 text-[10px] cursor-pointer"
                       >
                         {copiedField === 'origin' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -452,9 +605,13 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                       </button>
                     </div>
                     <div className="font-mono text-[10px] text-slate-200 break-all select-all bg-slate-950/60 p-1.5 rounded border border-slate-800/60">
-                      {diagnostics?.effectiveOrigin || 'https://ais-dev-3zwzb57zfek2buufbdgyym-655967031157.asia-southeast1.run.app'}
+                      {diagnostics?.effectiveOrigin || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000')}
                     </div>
                   </div>
+                </div>
+
+                <div className="p-2 bg-slate-900/60 border border-slate-800 rounded text-[11px] text-slate-400">
+                  <span className="text-slate-300 font-medium">Important:</span> Copy this Authorized Redirect URI into your Google Cloud Console Credentials. Do not open the callback URL directly in your browser address bar without clicking <strong>Authorize & Connect Gmail</strong>.
                 </div>
 
                 {/* 403 Error Resolution Steps */}
@@ -468,10 +625,10 @@ export const ConnectedAccountsPage: React.FC<Props> = ({ account, onConnect, onD
                       Open <strong className="text-white">Google Cloud Console</strong> &rarr; select Project <strong className="font-mono text-blue-300">{diagnostics?.projectNumber || '692550882871'}</strong>.
                     </li>
                     <li>
-                      Go to <strong className="text-white">APIs & Services &rarr; OAuth consent screen</strong>.
+                      Go to <strong className="text-white">APIs & Services &rarr; OAuth consent screen</strong> (or <strong className="text-white">Google Auth Platform &rarr; Audience</strong>).
                     </li>
                     <li>
-                      Under <strong className="text-white">Test users</strong>, click <strong className="text-white">+ ADD USERS</strong> and enter <strong className="font-mono text-emerald-300">hemasrinivasreddy263@gmail.com</strong>.
+                      Under <strong className="text-white">Test users</strong>, click <strong className="text-white">+ ADD USERS</strong> and enter <strong className="font-mono text-emerald-300">{diagnostics?.expectedEmail || 'hemasrinivasreddy263@gmail.com'}</strong>.
                     </li>
                     <li>
                       Go to <strong className="text-white">APIs & Services &rarr; Library</strong>, search <strong className="text-white">Gmail API</strong>, and confirm it is <strong className="text-emerald-300">ENABLED</strong>.

@@ -16,15 +16,32 @@ import { ResearchPage } from './pages/ResearchPage';
 import { ToastNotificationContainer, ToastItem } from './components/ToastNotification';
 import { ThreatAnalysis, UserProfile, GmailAccountState, NotificationItem, SystemSettings } from './types';
 import { playThreatAlertSound } from './utils/sound';
+import { isEmbeddedPreview, isOriginMismatch } from './utils/runtimeEnv';
 
 export const App: React.FC = () => {
-  const [activeView, setActiveView] = useState<string>('dashboard');
+  const [activeView, setActiveView] = useState<string>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/connected-accounts') {
+      return 'connected-accounts';
+    }
+    return 'dashboard';
+  });
   const [previousView, setPreviousView] = useState<string>('dashboard');
   const [threats, setThreats] = useState<ThreatAnalysis[]>([]);
   const [selectedThreat, setSelectedThreat] = useState<ThreatAnalysis | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [gmailAccount, setGmailAccount] = useState<GmailAccountState | null>(null);
-  const [oauthError, setOauthError] = useState<{ error: string; description: string } | null>(null);
+  const [oauthError, setOauthError] = useState<{
+    error: string;
+    description: string;
+    title?: string;
+    source?: 'google' | 'backend' | 'browser';
+    resolution?: string[];
+    consoleUrl?: string;
+    consoleLabel?: string;
+    exactValue?: string;
+    exactValueLabel?: string;
+    httpStatus?: number;
+  } | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [highlightThreats, setHighlightThreats] = useState<boolean>(false);
@@ -133,6 +150,9 @@ export const App: React.FC = () => {
 
     // Listen for OAuth completion message from popup window
     const handleOAuthMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) {
+        return;
+      }
       if (event.data && event.data.type === 'GMAIL_OAUTH_SUCCESS') {
         console.log('[MailGuard AI] Real Gmail OAuth authorized successfully for:', event.data.email);
         setOauthError(null);
@@ -146,11 +166,24 @@ export const App: React.FC = () => {
         const errorDesc = event.data.description || 'Unable to connect Gmail account.';
         console.warn('[MailGuard AI] OAuth authorization error received:', errorType, errorDesc);
 
-        setOauthError({ error: errorType, description: errorDesc });
+        setOauthError({
+          error: errorType,
+          description: errorDesc,
+          title: event.data.title || undefined,
+          source: event.data.source === 'google' || event.data.source === 'backend' || event.data.source === 'browser'
+            ? event.data.source
+            : undefined,
+          resolution: Array.isArray(event.data.resolution) ? event.data.resolution : undefined,
+          consoleUrl: event.data.consoleUrl || undefined,
+          consoleLabel: event.data.consoleLabel || undefined,
+          exactValue: event.data.exactValue || undefined,
+          exactValueLabel: event.data.exactValueLabel || undefined,
+          httpStatus: typeof event.data.httpStatus === 'number' ? event.data.httpStatus : undefined
+        });
 
         const errorToast: ToastItem = {
           id: `toast-err-${Date.now()}`,
-          title: `OAuth Error: ${errorType}`,
+          title: event.data.title || `OAuth Error: ${errorType}`,
           description: errorDesc,
           severity: 'HIGH',
           riskScore: 75,
@@ -161,8 +194,37 @@ export const App: React.FC = () => {
       }
     };
 
+    // If redirected directly back to /connected-accounts?status=success (non-popup fallback), clean URL and sync
+    if (typeof window !== 'undefined' && window.location.pathname === '/connected-accounts') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('status') === 'success') {
+        window.history.replaceState({}, '', '/connected-accounts');
+        setOauthError(null);
+        setTimeout(() => {
+          if (handleAnalyzeRecentEmailsRef.current) {
+            handleAnalyzeRecentEmailsRef.current('INBOX');
+          }
+        }, 400);
+      } else if (params.get('error')) {
+        const errCode = params.get('error') || 'oauth_error';
+        const errDesc = params.get('description') || 'Google OAuth authorization did not complete.';
+        window.history.replaceState({}, '', '/connected-accounts');
+        setOauthError({
+          error: errCode,
+          description: errDesc,
+          source: errCode === 'missing' || errCode === 'expired' || errCode === 'consumed' || errCode === 'mismatched' ? 'backend' : 'google'
+        });
+      }
+    }
+
     window.addEventListener('message', handleOAuthMessage);
-    return () => window.removeEventListener('message', handleOAuthMessage);
+    return () => {
+      window.removeEventListener('message', handleOAuthMessage);
+      if (popupPollRef.current) {
+        clearInterval(popupPollRef.current);
+        popupPollRef.current = null;
+      }
+    };
   }, []);
 
   // Handler: Select a threat to inspect
@@ -189,14 +251,32 @@ export const App: React.FC = () => {
         if (soundEnabled) {
           playThreatAlertSound('ACTION_ERROR', 80);
         }
-        alert(data.error || 'Failed to execute Gmail Spam/Quarantine action.');
+        const msg = data.error || 'Failed to execute Gmail Spam/Quarantine action.';
+        setToasts(prev => [{
+          id: `toast-action-err-${Date.now()}`,
+          title: 'Gmail Action Failed',
+          description: msg,
+          severity: 'HIGH',
+          riskScore: 75,
+          threatId,
+          timestamp: Date.now()
+        }, ...prev.slice(0, 3)]);
       }
     } catch (err: any) {
       console.error('Approve error:', err);
       if (soundEnabled) {
         playThreatAlertSound('ACTION_ERROR', 80);
       }
-      alert('Network or server error while executing Gmail action: ' + (err?.message || 'Unknown error'));
+      const msg = 'Network or server error while executing Gmail action: ' + (err?.message || 'Unknown error');
+      setToasts(prev => [{
+        id: `toast-action-err-${Date.now()}`,
+        title: 'Gmail Action Error',
+        description: msg,
+        severity: 'HIGH',
+        riskScore: 75,
+        threatId,
+        timestamp: Date.now()
+      }, ...prev.slice(0, 3)]);
     }
   };
 
@@ -217,14 +297,32 @@ export const App: React.FC = () => {
         if (soundEnabled) {
           playThreatAlertSound('ACTION_ERROR', 80);
         }
-        alert(data.error || 'Failed to execute Gmail Mark Safe action.');
+        const msg = data.error || 'Failed to execute Gmail Mark Safe action.';
+        setToasts(prev => [{
+          id: `toast-action-err-${Date.now()}`,
+          title: 'Gmail Action Failed',
+          description: msg,
+          severity: 'HIGH',
+          riskScore: 75,
+          threatId,
+          timestamp: Date.now()
+        }, ...prev.slice(0, 3)]);
       }
     } catch (err: any) {
       console.error('Reject error:', err);
       if (soundEnabled) {
         playThreatAlertSound('ACTION_ERROR', 80);
       }
-      alert('Network or server error while executing Gmail action: ' + (err?.message || 'Unknown error'));
+      const msg = 'Network or server error while executing Gmail action: ' + (err?.message || 'Unknown error');
+      setToasts(prev => [{
+        id: `toast-action-err-${Date.now()}`,
+        title: 'Gmail Action Error',
+        description: msg,
+        severity: 'HIGH',
+        riskScore: 75,
+        threatId,
+        timestamp: Date.now()
+      }, ...prev.slice(0, 3)]);
     }
   };
 
@@ -304,44 +402,183 @@ export const App: React.FC = () => {
   };
 
   const isConnectingOAuthRef = useRef(false);
+  const popupPollRef = useRef<number | null>(null);
 
   // Handler: Connect Gmail via Real OAuth
   const handleConnectGmail = async () => {
     if (isConnectingOAuthRef.current) return;
     isConnectingOAuthRef.current = true;
 
-    // 1. Open blank popup synchronously to preserve user gesture and avoid browser popup blocking
+    const inEmbeddedPreview = isEmbeddedPreview();
+    let popup: Window | null = null;
+
+    // 1. Open blank popup synchronously on user gesture (guarded for sandboxed iframes)
     const width = 600;
     const height = 700;
-    const left = window.screen.width / 2 - width / 2;
-    const top = window.screen.height / 2 - height / 2;
-
-    const popup = window.open(
-      'about:blank',
-      'gmail_oauth_popup',
-      `width=${width},height=${height},top=${top},left=${left},scrollbars=yes,resizable=yes`
-    );
+    const left = Math.max(0, (window.screen?.width || 1024) / 2 - width / 2);
+    const top = Math.max(0, (window.screen?.height || 768) / 2 - height / 2);
 
     try {
-      const res = await fetch('/api/gmail/auth');
+      popup = window.open(
+        'about:blank',
+        'gmail_oauth_popup',
+        `width=${width},height=${height},top=${top},left=${left},scrollbars=yes,resizable=yes`
+      );
+    } catch {
+      popup = null;
+    }
+
+    const safeClosePopup = () => {
+      try {
+        if (popup && !popup.closed) popup.close();
+      } catch {
+        // Ignore cross-origin/sandbox close errors
+      }
+    };
+
+    try {
+      const res = await fetch('/api/gmail/auth', { credentials: 'include' });
       const data = await res.json();
 
       if (!res.ok || data.error) {
-        if (popup && !popup.closed) popup.close();
-        alert(data.error || 'Failed to initiate Gmail connection.');
+        safeClosePopup();
+        setOauthError({
+          error: 'oauth_init_failed',
+          title: 'Backend OAuth Initialization Failed',
+          source: 'backend',
+          description: data.error || 'Failed to initiate Gmail connection.',
+          httpStatus: res.status
+        });
         return;
       }
 
-      if (data.url && popup && !popup.closed) {
-        popup.location.href = data.url;
-      } else if (!popup || popup.closed) {
-        // Popup was blocked by browser security policy
-        alert('Browser popup was blocked. Please enable popups for this site in your browser address bar to allow Google OAuth sign-in.');
+      const hostedOrigin = typeof data.origin === 'string' ? data.origin : '';
+      if (inEmbeddedPreview && hostedOrigin && isOriginMismatch(hostedOrigin)) {
+        safeClosePopup();
+        setOauthError({
+          error: 'preview_iframe_origin_mismatch',
+          title: 'Open Hosted App in a Browser Tab for Gmail OAuth',
+          source: 'browser',
+          description: `Google OAuth cannot safely complete inside Google AI Studio's embedded Preview because the Preview origin (${window.location.origin}) differs from the hosted application origin (${hostedOrigin}).`,
+          resolution: [
+            'Open the hosted application URL below directly in a normal Chrome tab.',
+            'Navigate to Connected Accounts and click "Authorize & Connect Gmail" there.',
+            'All existing Gmail OAuth security checks, scopes, and redirect URIs remain active on the hosted app.'
+          ],
+          exactValue: hostedOrigin,
+          exactValueLabel: 'Hosted Application URL'
+        });
+        return;
+      }
+
+      const authUrl = typeof data.url === 'string' ? data.url : '';
+      const hasValidGoogleAuthUrl = authUrl.startsWith('https://accounts.google.com/') && authUrl.includes('state=');
+
+      if (!hasValidGoogleAuthUrl) {
+        safeClosePopup();
+        setOauthError({
+          error: 'invalid_auth_url',
+          title: 'Backend Generated Invalid OAuth URL',
+          source: 'backend',
+          description: 'Server returned an invalid Google OAuth authorization URL (missing state or invalid endpoint).'
+        });
+        return;
+      }
+
+      let popupOpen = false;
+      try {
+        popupOpen = Boolean(popup && !popup.closed);
+      } catch {
+        popupOpen = false;
+      }
+
+      if (popup && popupOpen) {
+        setOauthError(null);
+        try {
+          popup.location.href = authUrl;
+        } catch {
+          safeClosePopup();
+          setOauthError({
+            error: 'preview_iframe_restricted',
+            title: 'Embedded Preview Restricted Google OAuth Popup',
+            source: 'browser',
+            description: 'The embedded Preview iframe blocked redirecting the Google sign-in popup. Open the hosted application directly in a normal browser tab to connect Gmail.',
+            resolution: [
+              'Open the hosted application URL below directly in Chrome.',
+              'Go to Connected Accounts and click "Authorize & Connect Gmail".'
+            ],
+            exactValue: hostedOrigin || window.location.origin,
+            exactValueLabel: 'Hosted Application URL'
+          });
+          return;
+        }
+
+        // Poll popup closure in case Google's COOP policy severs window.opener
+        if (popupPollRef.current) {
+          clearInterval(popupPollRef.current);
+        }
+        const pollStartedAt = Date.now();
+        popupPollRef.current = window.setInterval(async () => {
+          let isClosed = false;
+          try {
+            isClosed = popup ? popup.closed : true;
+          } catch {
+            // If cross-origin/COOP prevents reading popup.closed, stop polling safely on timeout
+            isClosed = false;
+          }
+
+          if (isClosed || Date.now() - pollStartedAt > 15 * 60 * 1000) {
+            if (popupPollRef.current) {
+              clearInterval(popupPollRef.current);
+              popupPollRef.current = null;
+            }
+            try {
+              const acctRes = await fetch('/api/gmail/account', { credentials: 'include' });
+              if (acctRes.ok) {
+                const acctData = await acctRes.json();
+                if (acctData.account?.isConnected) {
+                  setGmailAccount(acctData.account);
+                  setOauthError(null);
+                }
+              }
+            } catch {
+              // Ignore silent refresh errors
+            }
+          }
+        }, 800);
+      } else {
+        // Popup was blocked by browser or embedded iframe sandbox policy
+        setOauthError({
+          error: inEmbeddedPreview ? 'preview_popup_blocked' : 'popup_blocked',
+          title: inEmbeddedPreview
+            ? 'Embedded Preview Blocked Google Sign-In Popup'
+            : 'Browser Blocked Google Sign-In Popup',
+          source: 'browser',
+          description: inEmbeddedPreview
+            ? 'Google AI Studio\'s embedded Preview iframe cannot open the Google OAuth popup reliably. Open the hosted application directly in a normal Chrome tab to connect Gmail.'
+            : 'Browser popup was blocked. Please enable popups for this site in your browser address bar to allow Google OAuth sign-in.',
+          resolution: inEmbeddedPreview
+            ? [
+                'Open the hosted application URL below directly in a normal Chrome tab.',
+                'Go to Connected Accounts and click "Authorize & Connect Gmail".'
+              ]
+            : [
+                'Click the popup-blocked icon in your browser address bar and choose "Always allow pop-ups and redirects".',
+                'Click "Authorize & Connect Gmail" again.'
+              ],
+          exactValue: hostedOrigin || window.location.origin,
+          exactValueLabel: 'Hosted Application URL'
+        });
       }
     } catch (err: any) {
-      if (popup && !popup.closed) popup.close();
+      safeClosePopup();
       console.error('Connect Gmail error:', err);
-      alert('Network error connecting to Gmail OAuth endpoint.');
+      setOauthError({
+        error: 'network_error',
+        title: 'Network Error Contacting Server',
+        source: 'backend',
+        description: 'Network error connecting to Gmail OAuth endpoint.'
+      });
     } finally {
       setTimeout(() => {
         isConnectingOAuthRef.current = false;
@@ -376,6 +613,20 @@ export const App: React.FC = () => {
       if (!res.ok || data.error) {
         if (soundEnabled) {
           playThreatAlertSound('ACTION_ERROR', 80);
+        }
+        if (data.errorCode) {
+          setOauthError({
+            error: data.errorCode,
+            description: data.error || 'Failed to analyze recent messages.',
+            title: data.title,
+            source: data.source,
+            resolution: Array.isArray(data.resolution) ? data.resolution : undefined,
+            consoleUrl: data.consoleUrl,
+            consoleLabel: data.consoleLabel,
+            exactValue: data.exactValue,
+            exactValueLabel: data.exactValueLabel,
+            httpStatus: res.status
+          });
         }
         return { success: false, error: data.error || 'Failed to analyze recent messages.' };
       }
@@ -422,7 +673,7 @@ export const App: React.FC = () => {
 
       return {
         success: true,
-        count: data.analyzedCount || 0,
+        count: data.summary?.analyzedCount ?? data.analyzedCount ?? 0,
         threats: data.threats || []
       };
     } catch (err: any) {
